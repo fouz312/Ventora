@@ -29,10 +29,17 @@ export NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf
 python3 -m venv "$WORK/venv" && "$WORK/venv/bin/pip" install -q meson tomli packaging
 export PATH="$WORK/venv/bin:$PATH"
 
-fetch() {  # url dir
-  local url="$1" dir="$2"
+fetch() {  # dir url [fallback-url ...]  (retries, then tries the next mirror)
+  local dir="$1"; shift
   [ -d "$SRC/$dir" ] && return 0
-  curl -fsSL "$url" -o "$WORK/dl.tar" && mkdir -p "$SRC/$dir" && tar -xf "$WORK/dl.tar" -C "$SRC/$dir" --strip-components=1
+  local url
+  for url in "$@"; do
+    if curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$url" -o "$WORK/dl.tar"; then
+      mkdir -p "$SRC/$dir" && tar -xf "$WORK/dl.tar" -C "$SRC/$dir" --strip-components=1 && return 0
+    fi
+    echo "download failed: $url"
+  done
+  echo "all download sources failed for $dir"; return 1
 }
 
 cat > "$WORK/cross.ini" <<INI
@@ -67,23 +74,23 @@ autotools_build() {  # dir [extra configure args]
     && make -j"$(nproc)" && make install )
 }
 
-echo "== zlib";   fetch "https://github.com/madler/zlib/releases/download/v$ZLIB/zlib-$ZLIB.tar.gz" zlib
+echo "== zlib";   fetch zlib "https://github.com/madler/zlib/releases/download/v$ZLIB/zlib-$ZLIB.tar.gz"
 ( cd "$SRC/zlib" && ./configure --prefix="$PREFIX" --static && make -j"$(nproc)" && make install )
-echo "== libffi"; fetch "https://github.com/libffi/libffi/releases/download/v$FFI/libffi-$FFI.tar.gz" libffi
+echo "== libffi"; fetch libffi "https://github.com/libffi/libffi/releases/download/v$FFI/libffi-$FFI.tar.gz"
 autotools_build libffi --disable-docs
-echo "== pcre2";  fetch "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2/pcre2-$PCRE2.tar.gz" pcre2
+echo "== pcre2";  fetch pcre2 "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2/pcre2-$PCRE2.tar.gz"
 autotools_build pcre2 --disable-pcre2grep-libz --disable-pcre2grep-libbz2
-echo "== glib";   fetch "https://download.gnome.org/sources/glib/${GLIB%.*}/glib-$GLIB.tar.xz" glib
+echo "== glib";   fetch glib "https://download.gnome.org/sources/glib/${GLIB%.*}/glib-$GLIB.tar.xz"
 meson_build glib -Dtests=false -Dnls=disabled -Dlibmount=disabled -Dselinux=disabled -Dxattr=false \
   -Dglib_debug=disabled -Dintrospection=disabled -Dman-pages=disabled -Ddocumentation=false -Dsysprof=disabled
-echo "== pixman"; fetch "https://cairographics.org/releases/pixman-$PIXMAN.tar.gz" pixman
+echo "== pixman"; fetch pixman "https://cairographics.org/releases/pixman-$PIXMAN.tar.gz"
 meson_build pixman -Dtests=disabled -Ddemos=disabled -Dlibpng=disabled -Dgtk=disabled -Dopenmp=disabled
-echo "== libslirp"; fetch "https://gitlab.com/qemu-project/libslirp/-/archive/v$SLIRP/libslirp-v$SLIRP.tar.gz" libslirp
+echo "== libslirp"; fetch libslirp "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$SLIRP/libslirp-v$SLIRP.tar.gz" "https://gitlab.com/qemu-project/libslirp/-/archive/v$SLIRP/libslirp-v$SLIRP.tar.gz"
 meson_build libslirp
 
 echo "== qemu $QEMU_VERSION"
 if [ ! -d "$SRC/qemu" ]; then
-  curl -fsSL "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz" -o "$WORK/qemu.tar.xz"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz" -o "$WORK/qemu.tar.xz"
   mkdir -p "$SRC/qemu" && tar -xf "$WORK/qemu.tar.xz" -C "$SRC/qemu" --strip-components=1
   for p in "$HERE"/patches/*.patch; do [ -e "$p" ] && ( cd "$SRC/qemu" && patch -p1 < "$p" ); done
 fi
