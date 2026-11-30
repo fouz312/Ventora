@@ -21,7 +21,7 @@ object ServiceLocator {
     val library by lazy { LibraryRepository(app, db) }
     val vmManager by lazy { VmManager(app, db) }
     val apk by lazy { ApkManager(app) }
-    val compat by lazy { CompatEngine(File(app.filesDir, "runtimes")) { prefsHasVm } }
+    val compat by lazy { CompatEngine(File(app.filesDir, "winrt")) { prefsHasVm } }
 
     @Volatile var prefsHasVm: Boolean = false
 }

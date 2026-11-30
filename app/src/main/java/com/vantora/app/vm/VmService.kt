@@ -17,6 +17,7 @@ import com.vantora.app.R
 import com.vantora.app.core.GuestArch
 import com.vantora.app.core.ServiceLocator
 import com.vantora.app.device.NativeBridge
+import com.vantora.app.runtime.WinRunner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,8 +43,12 @@ class VmService : Service() {
         ServiceCompat.startForeground(this, 1, n, if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
 
         val id = intent?.getLongExtra("vmId", -1L) ?: -1L
-        if (id < 0 || VmRuntime.isBusy) { stopSelfResult(startId); return START_NOT_STICKY }
-        scope.launch { runVm(id); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+        val wine = intent?.getBooleanExtra("wine", false) ?: false
+        if ((id < 0 && !wine) || VmRuntime.isBusy) { stopSelfResult(startId); return START_NOT_STICKY }
+        scope.launch {
+            if (wine) WinRunner.run(applicationContext) else runVm(id)
+            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        }
         return START_NOT_STICKY
     }
 

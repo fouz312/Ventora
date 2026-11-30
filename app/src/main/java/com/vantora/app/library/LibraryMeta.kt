@@ -34,7 +34,7 @@ object LibraryMeta {
         fun list(k: String) = j.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
         val machine = runCatching { PeMachine.valueOf(j.optString("machine", "UNKNOWN")) }.getOrDefault(PeMachine.UNKNOWN)
         return WinAppInfo(e.displayName, j.optBoolean("isMsi"), machine, j.optInt("subsystem"),
-            j.optBoolean("dotnet"), list("imports"), list("tags").toSet())
+            j.optBoolean("dotnet"), list("imports"), list("tags").toSet(), e.uri)
     }
 
     fun args(e: LibraryEntry): Pair<String, String> {

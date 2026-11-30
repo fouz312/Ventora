@@ -13,7 +13,7 @@ android {
     defaultConfig {
         applicationId = "com.vantora.app"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 28   // Android 10+ blocks running files from app storage for newer targets; the Windows runner needs it
         versionCode = 1
         versionName = "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a") }
@@ -75,6 +75,9 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    implementation("org.tukaani:xz:1.9")
 
     testImplementation("junit:junit:4.13.2")
 }

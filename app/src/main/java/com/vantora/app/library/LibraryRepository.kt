@@ -45,7 +45,7 @@ class LibraryRepository(private val ctx: Context, db: AppDb) {
         "img", "vhd", "vhdx", "vmdk", "qcow2", "qcow" -> Category.VIRTUAL_DISK
         "exe" -> Category.EXE
         "msi" -> Category.MSI
-        "apk" -> Category.APK
+        "apk", "apks", "xapk", "apkm" -> Category.APK
         else -> Category.OTHER
     }
 

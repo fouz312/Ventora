@@ -10,7 +10,8 @@ data class WinAppInfo(
     val subsystem: Int,
     val isDotNet: Boolean,
     val imports: List<String>,
-    val tags: Set<String>
+    val tags: Set<String>,
+    val uri: String? = null
 )
 
 enum class CompatStatus(val label: String) {
@@ -42,17 +43,22 @@ interface ExecutionBackend {
     suspend fun launch(app: WinAppInfo, args: String, env: String): LaunchResult
 }
 
-/** Wine + Box64 (x86-64 → ARM64 translation of user-mode code). Needs a glibc userland, see docs. */
+/** Wine + Box64 inside the Debian runtime pack, started through proot (see docs/WINDOWS_RUNTIME.md). */
 class WineBox64Backend(private val root: File) : ExecutionBackend {
     override val id = "wine-box64"
     override val displayName = "Wine + Box64 (x86-64 on ARM64)"
-    private val dir get() = File(root, "wine-box64")
-    override fun isInstalled() = File(dir, "bin/wine64").exists() && File(dir, "bin/box64").exists()
-    override fun supports(app: WinAppInfo, caps: DeviceCaps) =
-        caps.isArm64 && (app.machine == PeMachine.X64 || (app.machine == PeMachine.X86 && caps.has32BitArm))
-    override suspend fun launch(app: WinAppInfo, args: String, env: String): LaunchResult =
-        if (!isInstalled()) LaunchResult.NotAvailable("The Wine+Box64 runtime is not installed (expected in ${dir.path}). Runtime packaging is not implemented in stage 1.")
-        else LaunchResult.NotAvailable("A runtime was found, but the process bridge that starts wine64 under box64 is not implemented in stage 1.")
+    override fun isInstalled() = File(root, "INSTALLED").exists() && File(root, "rootfs/opt/wine/bin/wine64").exists()
+    // The runtime pack contains a 64-bit Wine only, so 32-bit programs are not handled here.
+    override fun supports(app: WinAppInfo, caps: DeviceCaps) = caps.isArm64 && app.machine == PeMachine.X64
+    override suspend fun launch(app: WinAppInfo, args: String, env: String): LaunchResult {
+        if (app.isMsi) return LaunchResult.NotAvailable("MSI installers are not supported by the runner yet; only .exe programs.")
+        if (!isInstalled()) return LaunchResult.NotAvailable("The Windows runtime is not installed. Open the Windows tab and tap 'Download and install the Windows runtime' first.")
+        val err = com.vantora.app.runtime.WinRunner.start(
+            com.vantora.app.core.ServiceLocator.app,
+            com.vantora.app.runtime.WinRunner.Request(app.uri, app.fileName, args, env)
+        )
+        return if (err == null) LaunchResult.Started("Starting ${app.fileName} …") else LaunchResult.NotAvailable(err)
+    }
 }
 
 /** Wine for ARM64 Windows binaries on an ARM64 device (no CPU translation required). */

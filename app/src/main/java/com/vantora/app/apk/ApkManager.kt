@@ -21,19 +21,60 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
+import java.util.zip.ZipInputStream
 
 data class ApkInfo(
     val packageName: String, val label: String, val versionName: String?, val versionCode: Long,
     val minSdk: Int, val targetSdk: Int, val permissions: List<String>, val icon: Bitmap?,
-    val installed: Boolean, val installedVersion: String?
+    val installed: Boolean, val installedVersion: String?, val bundleParts: Int = 1
 )
 
 data class InstalledApp(val pkg: String, val label: String, val system: Boolean)
 
+/** Pure helpers for .apks / .xapk / .apkm bundles (a zip that holds a base APK plus split APKs). */
+object ApkBundle {
+    private val abiTokens = listOf("arm64_v8a", "armeabi_v7a", "x86_64", "x86", "mips64", "mips")
+
+    fun leaf(entryName: String): String = entryName.substringAfterLast('/').lowercase()
+
+    private fun normalize(s: String) = s.lowercase().replace('-', '_')
+
+    /** True when this entry is a CPU-architecture split for an ABI the device cannot run. */
+    fun isForeignAbi(entryName: String, deviceAbis: List<String>): Boolean {
+        val n = normalize(leaf(entryName))
+        val mine = deviceAbis.map { normalize(it) }.toSet()
+        // longest names first so "x86_64" is not mistaken for "x86"
+        val token = abiTokens.sortedByDescending { it.length }.firstOrNull { n.contains(it) } ?: return false
+        return token !in mine
+    }
+
+    /** Which APK entries of the bundle should be installed together. */
+    fun installable(names: List<String>, deviceAbis: List<String>): List<String> {
+        val apks = names.filter { it.lowercase().endsWith(".apk") }
+        val hasSplits = apks.any { it.lowercase().startsWith("splits/") }
+        val usable = apks.filter { !isForeignAbi(it, deviceAbis) }
+        if (hasSplits) return usable.filter { !it.lowercase().startsWith("standalones/") }
+        if (usable.any { it.lowercase().startsWith("standalones/") }) return listOfNotNull(usable.firstOrNull())
+        return usable
+    }
+
+    /** The entry that holds the app's manifest, icon and name (used only to show information). */
+    fun pickBase(names: List<String>): String? {
+        val apks = names.filter { it.lowercase().endsWith(".apk") }
+        apks.firstOrNull { leaf(it) == "base.apk" }?.let { return it }
+        apks.firstOrNull { leaf(it).startsWith("base-master") }?.let { return it }
+        return apks.firstOrNull {
+            val l = leaf(it)
+            !l.startsWith("config.") && !l.startsWith("split_config") && !l.startsWith("base-") && !l.contains("config")
+        } ?: apks.firstOrNull()
+    }
+}
+
 /**
- * Android APKs are installed by Android itself (PackageInstaller) and run as ordinary Android apps.
- * This has nothing to do with the Windows VM or the Windows compatibility backends.
- * Not supported yet: split bundles (.apks / .xapk / .apkm).
+ * Android APKs are installed by Android itself (PackageInstaller) and run as ordinary Android apps on the
+ * tablet's real processor and graphics chip. This has nothing to do with the Windows VM or Wine.
+ * Supports plain .apk and split bundles (.apks / .xapk / .apkm). OBB data files inside bundles are not copied.
  */
 class ApkManager(private val ctx: Context) {
     companion object {
@@ -43,10 +84,40 @@ class ApkManager(private val ctx: Context) {
 
     private val pm get() = ctx.packageManager
 
+    private fun stream(uri: Uri): InputStream = ctx.contentResolver.openInputStream(uri) ?: error("Cannot open the file")
+
+    /** Entry names if the file is a bundle; null if it is a plain APK. */
+    private fun bundleEntries(uri: Uri): List<String>? {
+        val names = mutableListOf<String>()
+        ZipInputStream(stream(uri)).use { z ->
+            var e = z.nextEntry
+            while (e != null) {
+                if (e.name == "AndroidManifest.xml") return null
+                names += e.name
+                e = z.nextEntry
+            }
+        }
+        return if (names.any { it.lowercase().endsWith(".apk") }) names else null
+    }
+
     suspend fun inspect(uri: Uri): ApkInfo? = withContext(Dispatchers.IO) {
         val tmp = File(ctx.cacheDir, "inspect-${uri.hashCode()}.apk")
         try {
-            ctx.contentResolver.openInputStream(uri)?.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } } ?: return@withContext null
+            val entries = bundleEntries(uri)
+            var parts = 1
+            if (entries == null) {
+                stream(uri).use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+            } else {
+                val base = ApkBundle.pickBase(entries) ?: return@withContext null
+                parts = ApkBundle.installable(entries, Build.SUPPORTED_ABIS.toList()).size
+                ZipInputStream(stream(uri)).use { z ->
+                    var e = z.nextEntry
+                    while (e != null) {
+                        if (e.name == base) { tmp.outputStream().use { o -> z.copyTo(o) }; break }
+                        e = z.nextEntry
+                    }
+                }
+            }
             @Suppress("DEPRECATION")
             val pi = pm.getPackageArchiveInfo(tmp.path, PackageManager.GET_PERMISSIONS) ?: return@withContext null
             val ai = pi.applicationInfo ?: return@withContext null
@@ -57,29 +128,56 @@ class ApkManager(private val ctx: Context) {
             val inst = try { pm.getPackageInfo(pi.packageName, 0) } catch (e: PackageManager.NameNotFoundException) { null }
             ApkInfo(pi.packageName, label, pi.versionName, PackageInfoCompat.getLongVersionCode(pi),
                 ai.minSdkVersion, ai.targetSdkVersion, pi.requestedPermissions?.toList() ?: emptyList(), icon,
-                inst != null, inst?.versionName)
+                inst != null, inst?.versionName, parts)
         } catch (t: Throwable) { null } finally { tmp.delete() }
     }
 
     fun isInstalled(pkg: String) = try { @Suppress("DEPRECATION") pm.getPackageInfo(pkg, 0); true } catch (e: PackageManager.NameNotFoundException) { false }
 
-    /** Installs through Android's official PackageInstaller; the system shows its own confirmation. */
+    /** Installs through Android's official PackageInstaller (single APK or all parts of a bundle in one session). */
     suspend fun install(uri: Uri) = withContext(Dispatchers.IO) {
+        val entries = bundleEntries(uri)
         val installer = pm.packageInstaller
         val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
-        installer.openSession(id).use { s ->
-            ctx.contentResolver.openInputStream(uri)?.use { inp ->
-                s.openWrite("base.apk", 0, -1).use { out -> inp.copyTo(out); s.fsync(out) }
-            } ?: error("Cannot open the APK")
-            val intent = Intent(ctx, InstallResultReceiver::class.java).setAction(ACTION)
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-            s.commit(PendingIntent.getBroadcast(ctx, id, intent, flags).intentSender)
+        try {
+            installer.openSession(id).use { s ->
+                if (entries == null) {
+                    stream(uri).use { inp -> s.openWrite("base.apk", 0, -1).use { out -> inp.copyTo(out); s.fsync(out) } }
+                } else {
+                    val chosen = ApkBundle.installable(entries, Build.SUPPORTED_ABIS.toList()).toSet()
+                    require(chosen.isNotEmpty()) { "No APK files found inside this bundle" }
+                    var n = 0
+                    ZipInputStream(stream(uri)).use { z ->
+                        var e = z.nextEntry
+                        while (e != null) {
+                            if (!e.isDirectory && e.name in chosen) {
+                                s.openWrite("part_${n++}.apk", 0, -1).use { out -> z.copyTo(out); s.fsync(out) }
+                            }
+                            e = z.nextEntry
+                        }
+                    }
+                }
+                val intent = Intent(ctx, InstallResultReceiver::class.java).setAction(ACTION)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                s.commit(PendingIntent.getBroadcast(ctx, id, intent, flags).intentSender)
+            }
+        } catch (t: Throwable) {
+            try { installer.abandonSession(id) } catch (_: Exception) { }
+            throw t
         }
     }
 
     fun launch(pkg: String): Boolean {
         val i = pm.getLaunchIntentForPackage(pkg) ?: return false
         ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return true
+    }
+
+    /** Opens the app's page in Google Play (falls back to the web page). */
+    fun openStore(pkg: String) {
+        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try { ctx.startActivity(market) } catch (e: Exception) {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
     }
 
     fun openAppSettings(pkg: String) {

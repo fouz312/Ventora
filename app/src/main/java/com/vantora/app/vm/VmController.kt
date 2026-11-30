@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.vantora.app.core.VmEntity
 import com.vantora.app.device.NativeBridge
+import com.vantora.app.runtime.WinRunner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,7 +34,10 @@ object VmController {
     }
 
     /** ACPI power button: Windows shuts down cleanly. */
-    fun shutDown(onResult: (String) -> Unit = {}) = qmp("system_powerdown", onResult)
+    fun shutDown(onResult: (String) -> Unit = {}) {
+        if (VmRuntime.qmpPath == null && WinRunner.isRunning) { WinRunner.stop(); onResult("Stopping the Windows program session…"); return }
+        qmp("system_powerdown", onResult)
+    }
     fun restart(onResult: (String) -> Unit = {}) = qmp("system_reset", onResult)
 
     /** Equivalent to pulling the plug: may corrupt the guest file system. */
